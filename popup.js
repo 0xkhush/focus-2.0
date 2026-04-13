@@ -1,4 +1,4 @@
-// Popup script for YouTube Content Filter
+// Popup script for YouTube Content Filter (v2.0 — ML Server)
 
 document.addEventListener("DOMContentLoaded", function () {
   // DOM Elements
@@ -30,37 +30,12 @@ document.addEventListener("DOMContentLoaded", function () {
   const toastIcon = document.getElementById("toastIcon");
   const toastMessage = document.getElementById("toastMessage");
   
-  // API Key Elements
-  const apiWarning = document.getElementById("apiWarning");
-  const mainContent = document.getElementById("mainContent");
-  const setupApiBtn = document.getElementById("setupApiBtn");
-  const settingsBtn = document.getElementById("settingsBtn");
-  
   // State
   let currentFilter = "all";
   let channelCache = {};
-  let hasApiKey = false;
 
-  // Initialize - Check API key first
-  checkApiKey();
-  
-  // Check if API key exists
-  function checkApiKey() {
-    chrome.storage.local.get(["youtubeApiKey"], function (result) {
-      hasApiKey = !!result.youtubeApiKey;
-      
-      if (hasApiKey) {
-        // API key exists - show main content
-        apiWarning.classList.remove("show");
-        mainContent.classList.remove("hidden");
-        loadState();
-      } else {
-        // No API key - show warning
-        apiWarning.classList.add("show");
-        mainContent.classList.add("hidden");
-      }
-    });
-  }
+  // Initialize — no API key needed, just load state
+  loadState();
   
   // Load saved state
   function loadState() {
@@ -218,6 +193,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const wasAllowed = channelCache[channelId].allowed;
     channelCache[channelId].allowed = !wasAllowed;
     channelCache[channelId].learnedAt = Date.now();
+    channelCache[channelId].manuallySet = true;
     
     chrome.storage.local.set({ channelCache: channelCache }, function () {
       const channelName = channelCache[channelId].channelTitle || channelId;
@@ -226,8 +202,6 @@ document.addEventListener("DOMContentLoaded", function () {
       
       updateLearnedCount();
       renderChannelList(currentFilter);
-      
-      console.log(`Channel ${channelId} toggled to ${newStatus}`);
     });
   }
 
@@ -242,23 +216,19 @@ document.addEventListener("DOMContentLoaded", function () {
       
       updateLearnedCount();
       renderChannelList(currentFilter);
-      
-      console.log(`Channel ${channelId} removed from cache`);
     });
   }
 
-  // Event Listeners
-  
-  // Setup API Key button
-  setupApiBtn.addEventListener("click", function () {
-    window.location.href = "setup.html";
-  });
+  // ── Event Listeners ──────────────────────────────────────────────────────
   
   // Settings button
-  settingsBtn.addEventListener("click", function () {
-    window.location.href = "setup.html";
-  });
-  
+  const settingsBtn = document.getElementById("settingsBtn");
+  if (settingsBtn) {
+    settingsBtn.addEventListener("click", function () {
+      window.location.href = "setup.html";
+    });
+  }
+
   // Toggle filter
   enableToggle.addEventListener("change", function () {
     const enabled = this.checked;
@@ -277,7 +247,6 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // View channels button
   viewCacheBtn.addEventListener("click", function () {
-    // Refresh cache data before showing modal
     chrome.storage.local.get(["channelCache"], function (result) {
       channelCache = result.channelCache || {};
       updateLearnedCount();
@@ -330,7 +299,6 @@ document.addEventListener("DOMContentLoaded", function () {
       channelModal.classList.remove("active");
       updateLearnedCount();
       showToast("All channels cleared", "success");
-      console.log("Channel cache cleared");
     });
   });
 
@@ -346,10 +314,6 @@ document.addEventListener("DOMContentLoaded", function () {
       if (changes.channelCache) {
         channelCache = changes.channelCache.newValue || {};
         updateLearnedCount();
-      }
-      // Check if API key was added/removed
-      if (changes.youtubeApiKey) {
-        checkApiKey();
       }
     }
   });

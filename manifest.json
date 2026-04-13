@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "YouTube Content Filter",
-  "version": "1.0",
-  "description": "Blocks non-constructive YouTube videos. Only allows educational, music, study, and news content.",
+  "version": "2.0",
+  "description": "Blocks non-constructive YouTube videos using AI. Only allows educational, music, study, and news content.",
   "permissions": ["storage", "tabs"],
   "host_permissions": [
     "https://www.youtube.com/*",
-    "https://www.googleapis.com/*"
+    "http://*/*",
+    "https://*/*"
   ],
   "content_scripts": [
     {

@@ -393,63 +393,9 @@
                 color: white;
             }
 
-            /* API Key Warning */
-            .api-warning {
-                display: none;
-                background: linear-gradient(145deg, rgba(251, 191, 36, 0.2), rgba(251, 191, 36, 0.1));
-                border: 1px solid rgba(251, 191, 36, 0.3);
-                border-radius: 12px;
-                padding: 16px;
-                margin-bottom: 16px;
-                text-align: center;
-            }
-
-            .api-warning.show {
-                display: block;
-            }
-
-            .api-warning-icon {
-                font-size: 32px;
-                margin-bottom: 8px;
-            }
-
-            .api-warning-title {
-                font-size: 14px;
-                font-weight: 600;
-                margin-bottom: 6px;
-                color: #fbbf24;
-            }
-
-            .api-warning-text {
-                font-size: 12px;
-                opacity: 0.8;
-                margin-bottom: 12px;
-            }
-
-            .api-warning-btn {
-                background: linear-gradient(135deg, #f59e0b, #d97706);
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 8px;
-                font-size: 12px;
-                font-weight: 600;
-                cursor: pointer;
-                transition: all 0.2s;
-            }
-
-            .api-warning-btn:hover {
-                transform: translateY(-2px);
-                box-shadow: 0 4px 12px rgba(245, 158, 11, 0.4);
-            }
-
-            /* Main content hidden when no API key */
+            /* Main content */
             .main-content {
                 display: block;
-            }
-
-            .main-content.hidden {
-                display: none;
             }
 
             /* Modal Overlay */
@@ -847,15 +793,7 @@
 
         <!-- Main Container -->
         <div class="container">
-            <!-- API Key Warning (shown when no API key) -->
-            <div class="api-warning" id="apiWarning">
-                <div class="api-warning-icon">KEY</div>
-                <div class="api-warning-title">API Key Required</div>
-                <div class="api-warning-text">Please configure your YouTube Data API key to use this extension.</div>
-                <button class="api-warning-btn" id="setupApiBtn">Setup API Key</button>
-            </div>
-
-            <!-- Main Content (hidden when no API key) -->
+            <!-- Main Content (always visible - no API key needed) -->
             <div class="main-content" id="mainContent">
                 <!-- Status Card -->
                 <div class="status-card">
@@ -940,7 +878,7 @@
 
         <!-- Footer -->
         <div class="footer">
-            <span class="footer-text">YouTube Content Filter v1.0</span>
+            <span class="footer-text">YouTube Content Filter v2.0</span>
             <button class="settings-btn" id="settingsBtn">
                 <span>Settings</span>
             </button>
@@ -979,7 +917,7 @@
             <div class="confirm-box">
                 <div class="confirm-icon">!</div>
                 <div class="confirm-title">Clear All Channels?</div>
-                <div class="confirm-text">This will remove all learned channels. The extension will need to re-learn from the API.</div>
+                <div class="confirm-text">This will remove all learned channels. The ML server will re-classify videos as you browse.</div>
                 <div class="confirm-buttons">
                     <button class="confirm-btn cancel" id="confirmCancel">Cancel</button>
                     <button class="confirm-btn confirm" id="confirmClear">Clear All</button>

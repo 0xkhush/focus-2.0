@@ -1,10 +1,24 @@
 // Background service worker for YouTube Content Filter
+// Uses custom ML server instead of YouTube Data API
 
-// Get API key from storage (no hardcoded key)
-async function getApiKey() {
+// ─── CONFIG ──────────────────────────────────────────────────────────────────
+// Server URL loaded from storage — configure in extension settings
+const DEFAULT_API_URL = "http://161.118.170.116:8080/predict";
+
+async function getApiUrl() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(["youtubeApiKey"], (result) => {
-      resolve(result.youtubeApiKey || null);
+    chrome.storage.local.get(["mlServerUrl"], (result) => {
+      resolve(result.mlServerUrl || DEFAULT_API_URL);
+    });
+  });
+}
+
+// ─── CHANNEL CACHE ───────────────────────────────────────────────────────────
+
+async function getChannelCache() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["channelCache"], (result) => {
+      resolve(result.channelCache || {});
     });
   });
 }
@@ -16,52 +30,37 @@ async function cleanupDuplicateChannels() {
   const cleanedCache = {};
   let duplicatesRemoved = 0;
 
-  // Group channels by title (normalized)
   for (const [channelId, data] of Object.entries(channelCache)) {
     if (!data.channelTitle) {
-      // Keep entries without title but with valid UC ID
-      if (channelId.startsWith("UC")) {
+      if (channelId.startsWith("UC") || channelId.startsWith("@")) {
         cleanedCache[channelId] = data;
       }
       continue;
     }
 
     const normalizedTitle = data.channelTitle.toLowerCase().trim();
-    
     if (!channelsByTitle[normalizedTitle]) {
       channelsByTitle[normalizedTitle] = [];
     }
     channelsByTitle[normalizedTitle].push({ id: channelId, data: data });
   }
 
-  // For each channel title, keep only the best entry
   for (const [title, entries] of Object.entries(channelsByTitle)) {
     if (entries.length === 1) {
-      // No duplicates, keep as is
       cleanedCache[entries[0].id] = entries[0].data;
     } else {
-      // Multiple entries - pick the best one
-      // Priority: 1) manuallySet, 2) UC channel ID, 3) most recent
       duplicatesRemoved += entries.length - 1;
-      
       const best = entries.reduce((best, current) => {
-        // Prefer manually set
         if (current.data.manuallySet && !best.data.manuallySet) return current;
         if (best.data.manuallySet && !current.data.manuallySet) return best;
-        
-        // Prefer UC channel ID (real YouTube channel ID)
         if (current.id.startsWith("UC") && !best.id.startsWith("UC")) return current;
         if (best.id.startsWith("UC") && !current.id.startsWith("UC")) return best;
-        
-        // Prefer most recent
         return (current.data.learnedAt || 0) > (best.data.learnedAt || 0) ? current : best;
       });
-      
       cleanedCache[best.id] = best.data;
     }
   }
 
-  // Save cleaned cache if duplicates were removed
   if (duplicatesRemoved > 0) {
     console.log(`[YT Filter BG] Removed ${duplicatesRemoved} duplicate channel entries`);
     await new Promise((resolve) => {
@@ -75,13 +74,14 @@ async function cleanupDuplicateChannels() {
 // Run cleanup on extension startup
 cleanupDuplicateChannels();
 
-// Listen for messages from content script
+// ─── MESSAGE LISTENER ────────────────────────────────────────────────────────
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "checkVideo") {
-    checkVideoCategory(request.videoId, request.channelId)
+    checkVideoContent(request.channelId, request.channelName, request.title, request.description)
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ allowed: true, error: error.message }));
-    return true; // Keep the message channel open for async response
+    return true;
   }
 
   if (request.action === "clearChannelCache") {
@@ -113,65 +113,70 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.action === "checkApiKey") {
-    getApiKey()
-      .then((apiKey) => sendResponse({ hasKey: !!apiKey }))
-      .catch(() => sendResponse({ hasKey: false }));
-    return true;
-  }
-
   if (request.action === "cleanupDuplicates") {
     cleanupDuplicateChannels()
       .then((cleanedCache) => sendResponse({ success: true, count: Object.keys(cleanedCache).length }))
       .catch((error) => sendResponse({ success: false, error: error.message }));
     return true;
   }
+
+  // ── BATCH CLASSIFY (Feed Pre-Scanner) ──────────────────────────────────
+  if (request.action === "batchClassify") {
+    batchClassifyVideos(request.videos)
+      .then((results) => sendResponse({ results }))
+      .catch((error) => {
+        console.error("[YT Filter BG] Batch classify error:", error);
+        sendResponse({ results: [] });
+      });
+    return true;
+  }
 });
 
-// Check if video category is allowed with channel learning
-async function checkVideoCategory(videoId, channelId) {
-  try {
-    console.log(`[YT Filter BG] ========== Checking video: ${videoId} ==========`);
-    console.log(`[YT Filter BG] Channel ID from page: ${channelId || "NOT PROVIDED"}`);
+// ─── MAIN CHECK FUNCTION ─────────────────────────────────────────────────────
 
-    // STEP 1: Check cache FIRST (before even checking API key)
+async function checkVideoContent(channelId, channelName, title, description) {
+  try {
+    console.log(`[YT Filter BG] ========== Checking video ==========`);
+    console.log(`[YT Filter BG] Channel: ${channelName || channelId || "UNKNOWN"}`);
+    console.log(`[YT Filter BG] Title: ${title || "NONE"}`);
+
+    // STEP 1: Check cache FIRST
     const channelCache = await getChannelCache();
     const cacheSize = Object.keys(channelCache).length;
     console.log(`[YT Filter BG] Cache size: ${cacheSize} channels`);
 
     if (channelId && cacheSize > 0) {
-      // Try exact match first
+      // Try exact match
       if (channelCache[channelId] !== undefined) {
-        console.log(`[YT Filter BG] CACHE HIT (exact): ${channelId}`);
         const cached = channelCache[channelId];
-        return {
-          allowed: cached.allowed,
-          reason: cached.allowed
-            ? "Channel whitelisted (learned)"
-            : "Channel blacklisted (learned)",
-          title: cached.channelTitle || "Cached decision",
-          category: cached.category,
-          channelTitle: cached.channelTitle,
-          channelId: channelId,
-          fromCache: true,
-        };
+        // Skip auto-learned feed-prescan entries for BLOCKING (they may be inaccurate)
+        // Only trust manual or full-video-page learnings for blocking
+        if (cached.allowed || cached.source !== "feed-prescan") {
+          console.log(`[YT Filter BG] CACHE HIT (exact): ${channelId}`);
+          return {
+            allowed: cached.allowed,
+            reason: cached.allowed ? "Channel whitelisted (learned)" : "Channel blacklisted (learned)",
+            title: cached.channelTitle || "Cached decision",
+            category: cached.category || "Learned",
+            channelTitle: cached.channelTitle,
+            channelId: channelId,
+            fromCache: true,
+          };
+        }
       }
-      
-      // Try to find by channel title or username match
-      for (const [cachedId, data] of Object.entries(channelCache)) {
-        // Check if username matches (@username format)
-        if (channelId.startsWith("@") && data.channelTitle) {
-          const normalizedTitle = data.channelTitle.toLowerCase().replace(/\s+/g, '');
-          const normalizedInput = channelId.substring(1).toLowerCase();
-          if (normalizedTitle === normalizedInput || cachedId.includes(normalizedInput)) {
-            console.log(`[YT Filter BG] CACHE HIT (username match): ${channelId} -> ${cachedId}`);
+
+      // Try EXACT channel name match only (no fuzzy matching)
+      if (channelName) {
+        for (const [cachedId, data] of Object.entries(channelCache)) {
+          if (data.channelTitle &&
+              data.channelTitle.toLowerCase().trim() === channelName.toLowerCase().trim() &&
+              (data.allowed || data.source !== "feed-prescan")) {
+            console.log(`[YT Filter BG] CACHE HIT (exact name): ${channelName}`);
             return {
               allowed: data.allowed,
-              reason: data.allowed
-                ? "Channel whitelisted (learned)"
-                : "Channel blacklisted (learned)",
-              title: data.channelTitle || "Cached decision",
-              category: data.category,
+              reason: data.allowed ? "Channel whitelisted (learned)" : "Channel blacklisted (learned)",
+              title: data.channelTitle,
+              category: data.category || "Learned",
               channelTitle: data.channelTitle,
               channelId: cachedId,
               fromCache: true,
@@ -179,109 +184,62 @@ async function checkVideoCategory(videoId, channelId) {
           }
         }
       }
-      
+
       console.log(`[YT Filter BG] CACHE MISS: ${channelId} not found in cache`);
     }
 
-    // STEP 2: Check if we have an API key
-    const API_KEY = await getApiKey();
-    
-    if (!API_KEY) {
-      console.log("[YT Filter BG] No API key configured");
-      return { 
-        allowed: true, 
-        error: "No API key configured. Please set up your API key in the extension settings.",
-        needsApiKey: true
-      };
-    }
-
-    // STEP 3: Make API call (cache miss)
-    console.log(`[YT Filter BG] Making API call for video: ${videoId}`);
-    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(API_KEY.trim())}`;
+    // STEP 2: Call our ML server
+    console.log(`[YT Filter BG] Calling ML server for prediction...`);
+    const API_URL = await getApiUrl();
 
     let response;
     try {
-      response = await fetch(url);
+      response = await fetch(API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel: channelName || "",
+          title: title || "",
+          description: description || "",
+        }),
+      });
     } catch (fetchError) {
-      console.error("[YT Filter BG] Network Error (Failed to fetch):", fetchError);
-      return { 
-        allowed: true, 
-        error: "Network error: Failed to fetch API. Please check your connection or ad-blocker."
+      console.error("[YT Filter BG] ML Server unreachable:", fetchError);
+      // If server is down, allow the video (fail-open)
+      return {
+        allowed: true,
+        error: "ML server unreachable. Please check your server is running.",
       };
     }
+
+    if (!response.ok) {
+      console.error("[YT Filter BG] ML Server error:", response.status);
+      return { allowed: true, error: `ML server error: ${response.status}` };
+    }
+
     const data = await response.json();
+    console.log(`[YT Filter BG] ML prediction:`, data);
 
-    // Handle API errors
-    if (data.error) {
-      console.error("[YT Filter BG] API Error:", data.error.message);
-      return { 
-        allowed: true, 
-        error: data.error.message 
-      };
+    const isConstructive = data.constructive === true;
+    const confidence = data.confidence || 0;
+    const category = isConstructive ? "Constructive" : "Non-constructive";
+
+    // STEP 3: Save to cache
+    const cacheKey = channelId || channelName || "unknown";
+    if (cacheKey !== "unknown") {
+      console.log(`[YT Filter BG] Saving to cache: ${channelName} = ${isConstructive ? "ALLOWED" : "BLOCKED"} (${(confidence * 100).toFixed(1)}%)`);
+      await learnChannel(cacheKey, isConstructive, category, channelName || channelId);
     }
-
-    if (!data.items || data.items.length === 0) {
-      console.log("[YT Filter BG] Video not found in API");
-      return { allowed: true, reason: "Video not found" };
-    }
-
-    const video = data.items[0];
-    const title = video.snippet.title.toLowerCase();
-    const description = video.snippet.description.toLowerCase();
-    const tags = video.snippet.tags
-      ? video.snippet.tags.join(" ").toLowerCase()
-      : "";
-    const categoryId = video.snippet.categoryId;
-    const videoChannelId = video.snippet.channelId; // This is the real channel ID from API
-    const channelTitle = video.snippet.channelTitle;
-
-    // Combine all text for analysis
-    const content = `${title} ${description} ${tags}`;
-
-    // STEP 4: Analyze if video is constructive
-    const isConstructive = isVideoConstructive(content, categoryId);
-    console.log(
-      `[YT Filter BG] Analysis result: ${isConstructive ? "CONSTRUCTIVE" : "NON-CONSTRUCTIVE"}`,
-    );
-
-    // STEP 5: Save to cache using the REAL channel ID from API
-    // This ensures consistent cache keys
-    if (videoChannelId) {
-      console.log(
-        `[YT Filter BG] Saving to cache: ${channelTitle} (${videoChannelId}) = ${isConstructive ? "ALLOWED" : "BLOCKED"}`,
-      );
-      await learnChannel(
-        videoChannelId,
-        isConstructive,
-        categoryId,
-        channelTitle,
-      );
-      
-      // Also cache the username format if we had one from the page
-      if (channelId && channelId !== videoChannelId && channelId.startsWith("@")) {
-        console.log(`[YT Filter BG] Also caching username mapping: ${channelId} -> ${videoChannelId}`);
-        await learnChannel(
-          channelId,
-          isConstructive,
-          categoryId,
-          channelTitle,
-        );
-      }
-    }
-
-    console.log(
-      `[YT Filter BG] Decision: ${channelTitle} is ${isConstructive ? "ALLOWED" : "BLOCKED"}`,
-    );
 
     return {
       allowed: isConstructive,
       reason: isConstructive
-        ? "Constructive content"
-        : "Non-constructive content",
-      title: video.snippet.title,
-      category: getCategoryName(categoryId),
-      channelId: videoChannelId,
-      channelTitle: channelTitle,
+        ? `Constructive content (${(confidence * 100).toFixed(0)}% confidence)`
+        : `Non-constructive content (${(confidence * 100).toFixed(0)}% confidence)`,
+      title: title || "Unknown",
+      category: category,
+      channelId: cacheKey,
+      channelTitle: channelName || channelId,
       fromCache: false,
     };
   } catch (error) {
@@ -290,25 +248,14 @@ async function checkVideoCategory(videoId, channelId) {
   }
 }
 
-// Get channel cache from storage
-async function getChannelCache() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(["channelCache"], (result) => {
-      resolve(result.channelCache || {});
-    });
-  });
-}
+// ─── CACHE MANAGEMENT ────────────────────────────────────────────────────────
 
-// Learn from channel decision and cache it
-async function learnChannel(channelId, allowed, categoryId, channelTitle) {
-  if (!channelId) {
-    console.log("[YT Filter BG] Cannot learn: No channel ID provided");
-    return;
-  }
+async function learnChannel(channelId, allowed, category, channelTitle) {
+  if (!channelId) return;
 
   const channelCache = await getChannelCache();
-  
-  // Check if this channel was manually set by user - don't override
+
+  // Don't override manually set channels
   if (channelCache[channelId]?.manuallySet) {
     console.log(`[YT Filter BG] Channel ${channelId} was manually set, not overriding`);
     return;
@@ -316,14 +263,13 @@ async function learnChannel(channelId, allowed, categoryId, channelTitle) {
 
   channelCache[channelId] = {
     allowed: allowed,
-    category: getCategoryName(categoryId),
+    category: category,
     channelTitle: channelTitle,
     learnedAt: Date.now(),
     count: (channelCache[channelId]?.count || 0) + 1,
     manuallySet: false,
   };
 
-  // Save to storage
   return new Promise((resolve) => {
     chrome.storage.local.set({ channelCache: channelCache }, () => {
       if (chrome.runtime.lastError) {
@@ -331,174 +277,25 @@ async function learnChannel(channelId, allowed, categoryId, channelTitle) {
         resolve();
         return;
       }
-      console.log(
-        `[YT Filter BG] CACHED: ${channelTitle} (${channelId}) = ${allowed ? "ALLOWED" : "BLOCKED"}`,
-      );
-      console.log(
-        `[YT Filter BG] Total cached channels: ${Object.keys(channelCache).length}`,
-      );
+      console.log(`[YT Filter BG] CACHED: ${channelTitle} (${channelId}) = ${allowed ? "ALLOWED" : "BLOCKED"}`);
       resolve();
     });
   });
 }
 
-// Determine if video is constructive based on content and category
-function isVideoConstructive(content, categoryId) {
-  // YouTube category IDs:
-  // ALLOWED CATEGORIES (always pass):
-  // 10: Music
-  // 27: Education
-  // 25: News & Politics
-  // 28: Science & Technology
-  
-  // BLOCKED CATEGORIES (always fail unless heavily educational):
-  // 20: Gaming
-  // 23: Comedy
-  // 24: Entertainment
-  // 22: People & Blogs
-
-  const allowedCategories = ["10", "27", "25", "28"];
-  const blockedCategories = ["20", "23", "24", "22"];
-
-  // If it's an allowed category, automatically allow
-  if (allowedCategories.includes(categoryId)) {
-    return true;
-  }
-
-  // If it's a blocked category, automatically block (no keyword analysis)
-  if (blockedCategories.includes(categoryId)) {
-    console.log(`[YT Filter BG] Category ${categoryId} is in blocked list - BLOCKED`);
-    return false;
-  }
-
-  // For other categories, use keyword analysis
-  const constructiveKeywords = [
-    "tutorial",
-    "learn",
-    "learning",
-    "education",
-    "educational",
-    "study",
-    "studying",
-    "course",
-    "lesson",
-    "lecture",
-    "how to",
-    "guide",
-    "explained",
-    "explain",
-    "music",
-    "classical",
-    "piano",
-    "guitar",
-    "instrumental",
-    "news",
-    "documentary",
-    "science",
-    "technology",
-    "programming",
-    "coding",
-    "math",
-    "mathematics",
-    "physics",
-    "chemistry",
-    "biology",
-    "history",
-    "language",
-    "book",
-    "reading",
-    "writing",
-    "productivity",
-    "focus",
-    "concentration",
-  ];
-
-  // Check for non-constructive keywords
-  const nonConstructiveKeywords = [
-    "vlog",
-    "prank",
-    "funny moments",
-    "compilation",
-    "reaction",
-    "challenge",
-    "drama",
-    "gossip",
-    "gaming",
-    "gameplay",
-    "let's play",
-    "fortnite",
-    "tiktok",
-    "meme",
-    "fail",
-    "roast",
-    "entertainment",
-    "funny",
-    "comedy",
-    "skit",
-    "parody",
-  ];
-
-  // Count constructive matches
-  let constructiveScore = 0;
-  for (const keyword of constructiveKeywords) {
-    if (content.includes(keyword)) {
-      constructiveScore++;
-    }
-  }
-
-  // Count non-constructive matches
-  let nonConstructiveScore = 0;
-  for (const keyword of nonConstructiveKeywords) {
-    if (content.includes(keyword)) {
-      nonConstructiveScore++;
-    }
-  }
-
-  // Default to BLOCKED unless constructive score is clearly higher
-  // Require at least 2 more constructive keywords than non-constructive
-  return constructiveScore >= nonConstructiveScore + 2;
-}
-
-// Get category name from ID
-function getCategoryName(categoryId) {
-  const categories = {
-    1: "Film & Animation",
-    2: "Autos & Vehicles",
-    10: "Music",
-    15: "Pets & Animals",
-    17: "Sports",
-    19: "Travel & Events",
-    20: "Gaming",
-    22: "People & Blogs",
-    23: "Comedy",
-    24: "Entertainment",
-    25: "News & Politics",
-    26: "Howto & Style",
-    27: "Education",
-    28: "Science & Technology",
-    29: "Nonprofits & Activism",
-  };
-
-  return categories[categoryId] || "Unknown";
-}
-
-// Update channel status (allow/block)
 async function updateChannelStatus(channelId, allowed) {
-  if (!channelId) {
-    throw new Error("No channel ID provided");
-  }
+  if (!channelId) throw new Error("No channel ID provided");
 
   const channelCache = await getChannelCache();
-  
+
   if (channelCache[channelId]) {
     channelCache[channelId].allowed = allowed;
     channelCache[channelId].learnedAt = Date.now();
     channelCache[channelId].manuallySet = true;
-    
+
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ channelCache: channelCache }, () => {
         if (chrome.runtime.lastError) {
-          console.error("Error updating channel:", chrome.runtime.lastError);
           reject(chrome.runtime.lastError);
           return;
         }
@@ -511,21 +308,17 @@ async function updateChannelStatus(channelId, allowed) {
   }
 }
 
-// Delete channel from cache
 async function deleteChannelFromCache(channelId) {
-  if (!channelId) {
-    throw new Error("No channel ID provided");
-  }
+  if (!channelId) throw new Error("No channel ID provided");
 
   const channelCache = await getChannelCache();
-  
+
   if (channelCache[channelId]) {
     delete channelCache[channelId];
-    
+
     return new Promise((resolve, reject) => {
       chrome.storage.local.set({ channelCache: channelCache }, () => {
         if (chrome.runtime.lastError) {
-          console.error("Error deleting channel:", chrome.runtime.lastError);
           reject(chrome.runtime.lastError);
           return;
         }
@@ -535,5 +328,77 @@ async function deleteChannelFromCache(channelId) {
     });
   } else {
     throw new Error("Channel not found in cache");
+  }
+}
+
+// ─── BATCH CLASSIFY (Feed Pre-Scanner) ──────────────────────────────────────
+
+async function batchClassifyVideos(videos) {
+  if (!videos || videos.length === 0) return [];
+
+  const API_URL = await getApiUrl();
+  const batchUrl = API_URL.replace("/predict", "/predict/batch");
+
+  try {
+    const response = await fetch(batchUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        videos: videos.map(v => ({
+          channel: v.channel || "",
+          title: v.title || "",
+          description: "",  // No description available from thumbnails
+        })),
+      }),
+    });
+
+    if (!response.ok) {
+      console.error("[YT Filter BG] Batch API error:", response.status);
+      return [];
+    }
+
+    const data = await response.json();
+    const results = data.results || [];
+
+    // Cache each channel's classification for instant future lookups
+    const channelCache = await getChannelCache();
+    let cacheUpdated = false;
+
+    for (let i = 0; i < videos.length; i++) {
+      const vid = videos[i];
+      const result = results[i];
+      if (!result || !vid.channel) continue;
+
+      // Only cache if not already in cache
+      const cacheKey = vid.channel.toLowerCase().trim();
+      const alreadyCached = Object.values(channelCache).some(
+        c => c.channelTitle && c.channelTitle.toLowerCase().trim() === cacheKey
+      );
+
+      if (!alreadyCached) {
+        const key = `@${vid.channel.replace(/\s+/g, '')}`;
+        channelCache[key] = {
+          allowed: result.constructive,
+          channelTitle: vid.channel,
+          category: result.constructive ? "Constructive" : "Non-constructive",
+          learnedAt: Date.now(),
+          source: "feed-prescan",
+        };
+        cacheUpdated = true;
+      }
+    }
+
+    if (cacheUpdated) {
+      await new Promise(resolve => {
+        chrome.storage.local.set({ channelCache }, resolve);
+      });
+    }
+
+    console.log(`[YT Filter BG] Batch classified ${results.length} videos`);
+    return results;
+
+  } catch (error) {
+    console.error("[YT Filter BG] Batch fetch error:", error);
+    return [];
   }
 }
